@@ -13,6 +13,10 @@ CACHE_TTL_SECONDS = "60"
 # - TURSO_AUTH_TOKEN
 # - R2_PUBLIC_BASE
 
+[[services]]
+binding = "CATALOG"
+service = "store-data"
+
 [observability]
 enabled = true
 

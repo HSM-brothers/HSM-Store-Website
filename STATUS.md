@@ -1,11 +1,12 @@
 # Storefront
 
-30/12/2026. Branch store-photo-paths. Local Worker change only. The active site already uses
-store-0000000001. Keep historic R2_PUBLIC_BASE links. For catalog filenames, use /photos/<sha256>
-on the API origin with CATALOG_API_URL and a server-side, read-only marketplace CATALOG_API_KEY.
-The route verifies an active primary photo, MIME and digest. Configure and check this route before
-switching HSM filenames. npm run typecheck and both node --experimental-strip-types --test test/photos.mjs
-tests passed in workers/api. No deployment.
+30/12/2026. Branch store-photo-paths. Live hsm-store-api still uses store-0000000001. Keep old
+R2_PUBLIC_BASE links. For /photos/<sha256> use the CATALOG service binding to store-data, the
+CATALOG_API_URL origin and a server-side read-only CATALOG_API_KEY. The initial URL-only proxy
+returned HTTP 500 on published photos. The new version rejects redirects and checks active primary
+listing, MIME and content digest. Preserve the binding on deploy. Verify real listed JPEGs and a
+denied hash on the preview before promotion. Both tests and TypeScript passed. Checked 612 products,
+23 categories and all 509 live photo digests. The existing GitHub Pages site loaded the images.
 
 29/12/2026. Local branch `storefront-audit`. No deployment or live access.
 

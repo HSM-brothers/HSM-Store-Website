@@ -4,6 +4,7 @@ interface Env {
   TURSO_URL: string;
   TURSO_AUTH_TOKEN: string;
   R2_PUBLIC_BASE: string;
+  CATALOG?: Fetcher;
   CATALOG_API_URL?: string;
   CATALOG_API_KEY?: string;
   ALLOWED_ORIGINS: string;
@@ -162,7 +163,7 @@ async function listCategories(env: Env): Promise<string[]> {
   return result.rows.map((r) => String(r.category));
 }
 
-export async function sharedImage(env: Env, hash: string, cors: Headers, client: Pick<Client, "execute">, retrieve = fetch): Promise<Response> {
+export async function sharedImage(env: Env, hash: string, cors: Headers, client: Pick<Client, "execute">, retrieve: typeof fetch = env.CATALOG ? env.CATALOG.fetch.bind(env.CATALOG) : fetch): Promise<Response> {
   if (!/^[0-9a-f]{64}$/.test(hash)) return json({ error: "not_found" }, { status: 404, cors });
   if (!env.CATALOG_API_URL || !env.CATALOG_API_KEY) return json({ error: "unavailable" }, { status: 503, cors });
   const listed = await client.execute({
@@ -174,7 +175,7 @@ export async function sharedImage(env: Env, hash: string, cors: Headers, client:
   if (upstream.protocol !== "https:" || upstream.username || upstream.password || upstream.search || upstream.hash ||
       !/^\/(?:catalog\/v1\/?)?$/.test(upstream.pathname)) return json({error:"configuration"}, {status:503,cors});
   upstream.pathname = "/catalog/v1/photos/" + hash;
-  const r = await retrieve(upstream, { headers: { Authorization: "Bearer " + env.CATALOG_API_KEY }, redirect: "error", signal: AbortSignal.timeout(8000) });
+  const r = await retrieve(upstream, { headers: { Authorization: "Bearer " + env.CATALOG_API_KEY }, redirect: "manual", signal: AbortSignal.timeout(8000) });
   const type = r.headers.get("content-type") || "";
   if (r.status !== 200 || !/^image\/(?:jpeg|png|webp)$/.test(type)) return json({ error: "photo_unavailable" }, { status: 502, cors });
   const bytes = await r.arrayBuffer();
