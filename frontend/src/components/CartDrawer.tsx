@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { useI18n } from "@/i18n/I18nProvider";
 import { useCart } from "@/components/CartProvider";
-import { buildWhatsAppUrl, formatLineTotal, formatSubtotal } from "@/lib/cart";
+import { fetchAllProducts } from "@/lib/products";
+import { buildWhatsAppUrl, reconcileCart, formatLineTotal, formatSubtotal } from "@/lib/cart";
 
 // Replace via VITE_WHATSAPP_NUMBER at build time.
 const WHATSAPP_NUMBER =
@@ -11,6 +12,11 @@ export default function CartDrawer() {
   const { t, dir } = useI18n();
   const { state, dispatch, isOpen, closeCart } = useCart();
   const [customerName, setCustomerName] = useState("");
+
+  const [checking, setChecking] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [request, setRequest] = useState<AbortController | null>(null);
+  useEffect(() => () => request?.abort(), [request, state, isOpen, customerName]);
 
   // Lock body scroll while open.
   useEffect(() => {
@@ -35,14 +41,41 @@ export default function CartDrawer() {
 
   const sideClass = dir === "rtl" ? "left-0 border-r" : "right-0 border-l";
 
-  const handleCheckout = () => {
-    if (state.items.length === 0) return;
-    const url = buildWhatsAppUrl(
-      WHATSAPP_NUMBER,
-      state,
-      customerName.trim() || undefined,
-    );
-    window.open(url, "_blank", "noopener,noreferrer");
+  const handleCheckout = async () => {
+    if (!state.items.length || checking) return;
+    const controller = new AbortController();
+    setRequest(controller);
+    setChecking(true);
+    setNotice("");
+    try {
+      const products = await fetchAllProducts(controller.signal, true);
+      if (controller.signal.aborted) return;
+      const checked = reconcileCart(state, products);
+      const ar = dir === "rtl";
+      if (checked.changes.length || checked.unavailable.length) {
+        dispatch({ type: "hydrate", state: checked.state });
+        setNotice(
+          [
+            checked.unavailable.length
+              ? (ar ? "أزل الأصناف غير المتوفرة " : "Remove unavailable items ") + checked.unavailable.join(", ")
+              : "",
+            checked.changes.length
+              ? (ar ? "راجع الأسعار واضغط مجددا للتأكيد. " : "Review changes and press again to confirm. ") +
+                checked.changes.join(", ")
+              : "",
+          ]
+            .filter(Boolean)
+            .join(" "),
+        );
+        return;
+      }
+      window.location.assign(buildWhatsAppUrl(WHATSAPP_NUMBER, checked.state, customerName.trim() || undefined));
+    } catch {
+      if (!controller.signal.aborted)
+        setNotice(dir === "rtl" ? "تعذر التحقق من الأسعار. حاول مجددا." : "Could not check prices. Try again.");
+    } finally {
+      setChecking(false);
+    }
   };
 
   return (
@@ -167,8 +200,10 @@ export default function CartDrawer() {
                 className="h-10 rounded-xl border border-line bg-bg px-3 text-sm text-fg outline-none focus:border-fg"
               />
             </label>
+            {notice && <p role="status" className="max-h-24 overflow-auto text-sm">{notice}</p>}
             <button
               type="button"
+              disabled={checking}
               onClick={handleCheckout}
               className="flex h-11 items-center justify-center gap-2 rounded-full bg-green-600 px-4 text-sm font-semibold text-white transition-colors hover:bg-green-700"
             >

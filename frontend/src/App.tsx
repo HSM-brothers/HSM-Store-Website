@@ -4,7 +4,7 @@ import CartDrawer from "@/components/CartDrawer";
 import ProductCard from "@/components/ProductCard";
 import { useCart } from "@/components/CartProvider";
 import { useI18n } from "@/i18n/I18nProvider";
-import { fetchCategories, fetchProducts, type Product } from "@/lib/products";
+import { fetchCategories, fetchAllProducts, type Product } from "@/lib/products";
 
 type Status = "loading" | "ready" | "error";
 
@@ -27,7 +27,7 @@ export default function App() {
     const controller = new AbortController();
     setStatus("loading");
     Promise.all([
-      fetchProducts({ limit: 500, signal: controller.signal }),
+      fetchAllProducts(controller.signal),
       fetchCategories(controller.signal),
     ])
       .then(([p, c]) => {
@@ -59,7 +59,7 @@ export default function App() {
   const matchesQuery = (p: Product) =>
     !q ||
     p.name.toLowerCase().includes(q) ||
-    p.sku_barcode.toLowerCase().includes(q) ||
+    (p.sku_barcode??"").toLowerCase().includes(q) ||
     (p.category ?? "").toLowerCase().includes(q);
 
   // Flat list: used when searching or when a single category is selected.

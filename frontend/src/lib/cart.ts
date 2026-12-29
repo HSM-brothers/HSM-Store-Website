@@ -24,6 +24,34 @@ export type CartAction =
   | { type: "clear" }
   | { type: "hydrate"; state: CartState };
 
+export function reconcileCart(state: CartState, catalog: Product[]) {
+  const fresh = new Map(catalog.map((p) => [p.id, p]));
+  const changes: string[] = [];
+  const unavailable: string[] = [];
+  const items = state.items.map((row) => {
+    const p = fresh.get(row.id);
+    if (!p?.in_stock || p.selling_price == null || !p.selling_price_currency) {
+      unavailable.push(row.name);
+      return row;
+    }
+    if (
+      row.selling_price !== p.selling_price ||
+      row.selling_price_currency !== p.selling_price_currency ||
+      row.unit !== p.unit
+    ) {
+      changes.push(
+        p.name +
+          " " +
+          formatPrice(row.selling_price, row.selling_price_currency) +
+          " → " +
+          formatPrice(p.selling_price, p.selling_price_currency),
+      );
+    }
+    return { ...row, ...p, qty: row.qty };
+  });
+  return { state: { items }, changes, unavailable };
+}
+
 export function cartReducer(state: CartState, action: CartAction): CartState {
   switch (action.type) {
     case "hydrate":
@@ -33,7 +61,7 @@ export function cartReducer(state: CartState, action: CartAction): CartState {
       if (existing) {
         return {
           items: state.items.map((i) =>
-            i.id === action.product.id ? { ...i, qty: i.qty + 1 } : i,
+            i.id === action.product.id ? { ...i, ...action.product, qty: i.qty + 1 } : i,
           ),
         };
       }

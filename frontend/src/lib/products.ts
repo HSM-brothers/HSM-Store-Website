@@ -29,6 +29,8 @@ export async function fetchProducts(opts?: {
   category?: string;
   q?: string;
   limit?: number;
+  offset?: number;
+  checkout?: boolean;
   signal?: AbortSignal;
 }): Promise<Product[]> {
   const url = new URL(`${API_BASE}/products`, window.location.origin);
@@ -36,10 +38,26 @@ export async function fetchProducts(opts?: {
   if (opts?.q) url.searchParams.set("q", opts.q);
   if (opts?.limit) url.searchParams.set("limit", String(opts.limit));
 
-  const res = await fetch(url.toString(), { signal: opts?.signal });
+  if (opts?.offset) url.searchParams.set("offset", String(opts.offset));
+  if (opts?.checkout) url.searchParams.set("checkout", "1");
+  const res = await fetch(url.toString(), {
+    signal: opts?.signal,
+    cache: opts?.checkout ? "no-store" : "default",
+  });
   if (!res.ok) throw new Error(`products fetch failed: ${res.status}`);
   const body = (await res.json()) as ProductsResponse;
   return body.products;
+}
+
+export async function fetchAllProducts(signal?: AbortSignal, checkout = false): Promise<Product[]> {
+  const products = new Map<string, Product>();
+  for (let offset = 0; ; offset += 500) {
+    const page = await fetchProducts({ signal, checkout, limit: 500, offset });
+    const before = products.size;
+    for (const p of page) products.set(p.id, p);
+    if (page.length < 500) return Array.from(products.values());
+    if (products.size === before) throw new Error("Catalog pagination stopped advancing");
+  }
 }
 
 export async function fetchCategories(signal?: AbortSignal): Promise<string[]> {

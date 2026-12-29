@@ -86,6 +86,11 @@ function json(body: unknown, init: { status?: number; cacheTtl?: number; cors: H
   return new Response(JSON.stringify(body), { status: init.status ?? 200, headers });
 }
 
+function storeDay() {
+  const parts = new Intl.DateTimeFormat("en-CA", {timeZone:"Asia/Beirut",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date());
+  return ["year","month","day"].map(k=>parts.find(p=>p.type===k)?.value).join("-");
+}
+
 const PRODUCT_SELECT = `
   SELECT
     p.id,
@@ -95,7 +100,11 @@ const PRODUCT_SELECT = `
     p.selling_price,
     p.selling_price_currency,
     p.sku_barcode,
-    p.stock_qty,
+    CASE WHEN EXISTS(SELECT 1 FROM inventory_batches b WHERE b.product_id=p.id)
+      THEN (SELECT COALESCE(SUM(b.current_stock),0) FROM inventory_batches b
+        WHERE b.product_id=p.id AND b.status='Active' AND b.current_stock>0
+        AND (b.expiration_date IS NULL OR substr(b.expiration_date,1,10)>=?))
+      ELSE coalesce(p.stock_qty,0) END AS stock_qty,
     p.status,
     (
       SELECT pi.filename
@@ -110,11 +119,11 @@ const PRODUCT_SELECT = `
 async function listProducts(env: Env, url: URL): Promise<PublicProduct[]> {
   const category = url.searchParams.get("category");
   const search = url.searchParams.get("q");
-  const limit = Math.min(parseInt(url.searchParams.get("limit") ?? "100", 10) || 100, 500);
+  const limit = Math.max(1, Math.min(parseInt(url.searchParams.get("limit") ?? "100", 10) || 100, 500));
   const offset = Math.max(parseInt(url.searchParams.get("offset") ?? "0", 10) || 0, 0);
 
   const where: string[] = [];
-  const args: (string | number)[] = [];
+  const args: (string | number)[] = [storeDay()];
   if (category) {
     where.push("p.category = ?");
     args.push(category);
@@ -125,7 +134,7 @@ async function listProducts(env: Env, url: URL): Promise<PublicProduct[]> {
     args.push(like, like);
   }
   const extraWhere = where.length ? " AND " + where.join(" AND ") : "";
-  const sql = `${PRODUCT_SELECT}${extraWhere} ORDER BY p.name ASC LIMIT ? OFFSET ?`;
+  const sql = `${PRODUCT_SELECT}${extraWhere} ORDER BY p.name ASC, p.id ASC LIMIT ? OFFSET ?`;
   args.push(limit, offset);
 
   const result = (await db(env).execute({ sql, args })) as ResultSet;
@@ -134,7 +143,7 @@ async function listProducts(env: Env, url: URL): Promise<PublicProduct[]> {
 
 async function getProduct(env: Env, id: string): Promise<PublicProduct | null> {
   const sql = `${PRODUCT_SELECT} AND p.id = ? LIMIT 1`;
-  const result = (await db(env).execute({ sql, args: [id] })) as ResultSet;
+  const result = (await db(env).execute({ sql, args: [storeDay(), id] })) as ResultSet;
   const first = result.rows[0];
   return first ? toPublic(env, first as unknown as ProductRow) : null;
 }
@@ -144,7 +153,7 @@ async function listCategories(env: Env): Promise<string[]> {
     sql: `SELECT DISTINCT category FROM products WHERE status = 'Active' AND category IS NOT NULL ORDER BY category ASC`,
     args: [],
   });
-  return result.rows.map((r) => String((r as { category: string }).category));
+  return result.rows.map((r) => String(r.category));
 }
 
 export default {
@@ -164,7 +173,8 @@ export default {
     // Edge cache key — strip Origin so cached body is shared across allowed origins.
     const cacheKey = new Request(url.toString(), { method: "GET" });
     const cache = caches.default;
-    const cached = await cache.match(cacheKey);
+    const fresh = url.pathname === "/products" && url.searchParams.get("checkout") === "1";
+    const cached = fresh ? undefined : await cache.match(cacheKey);
     if (cached) {
       const headers = new Headers(cached.headers);
       cors.forEach((v, k) => headers.set(k, v));
@@ -198,7 +208,8 @@ export default {
       }
 
       // Stash a copy in the edge cache (only successful GETs with a TTL).
-      if (response.status === 200 && response.headers.get("Cache-Control")) {
+      if (fresh) response.headers.set("Cache-Control","private, no-store");
+      if (!fresh && response.status === 200 && response.headers.get("Cache-Control")) {
         const toCache = new Response(response.clone().body, response);
         toCache.headers.set("X-Cache", "MISS");
         ctx.waitUntil(cache.put(cacheKey, toCache));
