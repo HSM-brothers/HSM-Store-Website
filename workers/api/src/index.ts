@@ -4,6 +4,8 @@ interface Env {
   TURSO_URL: string;
   TURSO_AUTH_TOKEN: string;
   R2_PUBLIC_BASE: string;
+  CATALOG_API_URL?: string;
+  CATALOG_API_KEY?: string;
   ALLOWED_ORIGINS: string;
   CACHE_TTL_SECONDS: string;
 }
@@ -41,13 +43,17 @@ function db(env: Env): Client {
   return _client;
 }
 
-function imageUrl(env: Env, productId: string, filename: string | null): string | null {
+export function imageUrl(env: Env, origin: string, productId: string, filename: string | null): string | null {
   if (!filename) return null;
+  if (filename.startsWith("catalog-")) {
+    const match = /^catalog-([0-9a-f]{64})\.(?:jpg|webp|png)$/.exec(filename);
+    return match ? origin + "/photos/" + match[1] : null;
+  }
   const base = env.R2_PUBLIC_BASE.replace(/\/+$/, "");
   return `${base}/products/${encodeURIComponent(productId)}/${encodeURIComponent(filename)}`;
 }
 
-function toPublic(env: Env, r: ProductRow): PublicProduct {
+function toPublic(env: Env, origin: string, r: ProductRow): PublicProduct {
   return {
     id: r.id,
     name: r.name,
@@ -57,7 +63,7 @@ function toPublic(env: Env, r: ProductRow): PublicProduct {
     selling_price_currency: r.selling_price_currency,
     sku_barcode: r.sku_barcode,
     in_stock: (r.stock_qty ?? 0) > 0,
-    image_url: imageUrl(env, r.id, r.primary_image_filename),
+    image_url: imageUrl(env, origin, r.id, r.primary_image_filename),
   };
 }
 
@@ -138,14 +144,14 @@ async function listProducts(env: Env, url: URL): Promise<PublicProduct[]> {
   args.push(limit, offset);
 
   const result = (await db(env).execute({ sql, args })) as ResultSet;
-  return result.rows.map((row) => toPublic(env, row as unknown as ProductRow));
+  return result.rows.map((row) => toPublic(env, url.origin, row as unknown as ProductRow));
 }
 
-async function getProduct(env: Env, id: string): Promise<PublicProduct | null> {
+async function getProduct(env: Env, origin: string, id: string): Promise<PublicProduct | null> {
   const sql = `${PRODUCT_SELECT} AND p.id = ? LIMIT 1`;
   const result = (await db(env).execute({ sql, args: [storeDay(), id] })) as ResultSet;
   const first = result.rows[0];
-  return first ? toPublic(env, first as unknown as ProductRow) : null;
+  return first ? toPublic(env, origin, first as unknown as ProductRow) : null;
 }
 
 async function listCategories(env: Env): Promise<string[]> {
@@ -154,6 +160,31 @@ async function listCategories(env: Env): Promise<string[]> {
     args: [],
   });
   return result.rows.map((r) => String(r.category));
+}
+
+export async function sharedImage(env: Env, hash: string, cors: Headers, client: Pick<Client, "execute">, retrieve = fetch): Promise<Response> {
+  if (!/^[0-9a-f]{64}$/.test(hash)) return json({ error: "not_found" }, { status: 404, cors });
+  if (!env.CATALOG_API_URL || !env.CATALOG_API_KEY) return json({ error: "unavailable" }, { status: 503, cors });
+  const listed = await client.execute({
+    sql: "SELECT 1 FROM products p JOIN product_images i ON p.id=i.product_id WHERE p.status='Active' AND i.is_primary=1 AND i.filename IN (?,?,?) LIMIT 1",
+    args: ["jpg", "webp", "png"].map(ext => "catalog-" + hash + "." + ext)
+  });
+  if (!listed.rows.length) return json({ error: "not_found" }, { status: 404, cors });
+  const upstream = new URL(env.CATALOG_API_URL);
+  if (upstream.protocol !== "https:" || upstream.username || upstream.password || upstream.search || upstream.hash ||
+      !/^\/(?:catalog\/v1\/?)?$/.test(upstream.pathname)) return json({error:"configuration"}, {status:503,cors});
+  upstream.pathname = "/catalog/v1/photos/" + hash;
+  const r = await retrieve(upstream, { headers: { Authorization: "Bearer " + env.CATALOG_API_KEY }, redirect: "error", signal: AbortSignal.timeout(8000) });
+  const type = r.headers.get("content-type") || "";
+  if (r.status !== 200 || !/^image\/(?:jpeg|png|webp)$/.test(type)) return json({ error: "photo_unavailable" }, { status: 502, cors });
+  const bytes = await r.arrayBuffer();
+  const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), b => b.toString(16).padStart(2, "0")).join("");
+  if (bytes.byteLength > 8 * 1024 * 1024 || digest !== hash) return json({ error: "photo_integrity" }, { status: 502, cors });
+  const headers = new Headers(cors);
+  headers.set("Content-Type", type);
+  headers.set("Cache-Control", "public, max-age=60");
+  headers.set("X-Content-Type-Options", "nosniff");
+  return new Response(bytes, { headers });
 }
 
 export default {
@@ -187,6 +218,8 @@ export default {
 
       if (url.pathname === "/health") {
         response = json({ ok: true }, { cors, cacheTtl: 0 });
+      } else if (url.pathname.startsWith("/photos/")) {
+        response = await sharedImage(env, url.pathname.slice(8), cors, db(env));
       } else if (url.pathname === "/products") {
         const data = await listProducts(env, url);
         response = json({ products: data, count: data.length }, { cors, cacheTtl: ttl });
@@ -198,7 +231,7 @@ export default {
         if (!id || id.includes("/")) {
           response = json({ error: "bad_id" }, { status: 400, cors });
         } else {
-          const product = await getProduct(env, id);
+          const product = await getProduct(env, url.origin, id);
           response = product
             ? json({ product }, { cors, cacheTtl: ttl })
             : json({ error: "not_found" }, { status: 404, cors });
