@@ -3,7 +3,7 @@ import { createClient, type Client, type ResultSet } from "@libsql/client/web";
 interface Env {
   TURSO_URL: string;
   TURSO_AUTH_TOKEN: string;
-  R2_PUBLIC_BASE: string;
+  R2_PUBLIC_BASE?: string;
   CATALOG?: Fetcher;
   CATALOG_API_URL?: string;
   CATALOG_API_KEY?: string;
@@ -34,6 +34,7 @@ interface PublicProduct {
   sku_barcode: string;
   in_stock: boolean;
   image_url: string | null;
+  image_tile_url: string | null;
 }
 
 let _client: Client | null = null;
@@ -44,12 +45,17 @@ function db(env: Env): Client {
   return _client;
 }
 
-export function imageUrl(env: Env, origin: string, productId: string, filename: string | null): string | null {
+// Photos come from the store-data catalog (store-data docs/CATALOG_PHOTOS.md): a catalog-<sha256> file is
+// served here through /photos/<sha256> (full size) and /photos/<sha256>?size=tile (256 px WebP). A legacy
+// products/<id>/<n> file still points at store-images only while R2_PUBLIC_BASE is set; when store 1's
+// last originals are moved into the catalog and the bucket is retired, unset it.
+export function imageUrl(env: Env, origin: string, productId: string, filename: string | null, size: "full" | "tile" = "full"): string | null {
   if (!filename) return null;
   if (filename.startsWith("catalog-")) {
     const match = /^catalog-([0-9a-f]{64})\.(?:jpg|webp|png)$/.exec(filename);
-    return match ? origin + "/photos/" + match[1] : null;
+    return match ? origin + "/photos/" + match[1] + (size === "tile" ? "?size=tile" : "") : null;
   }
+  if (size === "tile" || !env.R2_PUBLIC_BASE) return null;
   const base = env.R2_PUBLIC_BASE.replace(/\/+$/, "");
   return `${base}/products/${encodeURIComponent(productId)}/${encodeURIComponent(filename)}`;
 }
@@ -65,6 +71,7 @@ function toPublic(env: Env, origin: string, r: ProductRow): PublicProduct {
     sku_barcode: r.sku_barcode,
     in_stock: (r.stock_qty ?? 0) > 0,
     image_url: imageUrl(env, origin, r.id, r.primary_image_filename),
+    image_tile_url: imageUrl(env, origin, r.id, r.primary_image_filename, "tile"),
   };
 }
 
@@ -163,9 +170,11 @@ async function listCategories(env: Env): Promise<string[]> {
   return result.rows.map((r) => String(r.category));
 }
 
-export async function sharedImage(env: Env, hash: string, cors: Headers, client: Pick<Client, "execute">, retrieve: typeof fetch = env.CATALOG ? env.CATALOG.fetch.bind(env.CATALOG) : fetch): Promise<Response> {
+// Reads the store-data public photo route (no key: it serves only photos live catalog items use, immutable
+// and edge cached there). size "tile" is the 256 px WebP tile of the same master.
+export async function sharedImage(env: Env, hash: string, cors: Headers, client: Pick<Client, "execute">, retrieve: typeof fetch = env.CATALOG ? env.CATALOG.fetch.bind(env.CATALOG) : fetch, size: "full" | "tile" = "full"): Promise<Response> {
   if (!/^[0-9a-f]{64}$/.test(hash)) return json({ error: "not_found" }, { status: 404, cors });
-  if (!env.CATALOG_API_URL || !env.CATALOG_API_KEY) return json({ error: "unavailable" }, { status: 503, cors });
+  if (!env.CATALOG_API_URL) return json({ error: "unavailable" }, { status: 503, cors });
   const listed = await client.execute({
     sql: "SELECT 1 FROM products p JOIN product_images i ON p.id=i.product_id WHERE p.status='Active' AND i.is_primary=1 AND i.filename IN (?,?,?) LIMIT 1",
     args: ["jpg", "webp", "png"].map(ext => "catalog-" + hash + "." + ext)
@@ -174,16 +183,23 @@ export async function sharedImage(env: Env, hash: string, cors: Headers, client:
   const upstream = new URL(env.CATALOG_API_URL);
   if (upstream.protocol !== "https:" || upstream.username || upstream.password || upstream.search || upstream.hash ||
       !/^\/(?:catalog\/v1\/?)?$/.test(upstream.pathname)) return json({error:"configuration"}, {status:503,cors});
-  upstream.pathname = "/catalog/v1/photos/" + hash;
-  const r = await retrieve(upstream, { headers: { Authorization: "Bearer " + env.CATALOG_API_KEY }, redirect: "manual", signal: AbortSignal.timeout(8000) });
+  upstream.pathname = size === "tile" ? "/catalog/v1/public/tiles/256/" + hash : "/catalog/v1/public/photos/" + hash;
+  const r = await retrieve(upstream, { redirect: "manual", signal: AbortSignal.timeout(8000) });
   const type = r.headers.get("content-type") || "";
-  if (r.status !== 200 || !/^image\/(?:jpeg|png|webp)$/.test(type)) return json({ error: "photo_unavailable" }, { status: 502, cors });
+  if (r.status !== 200 || !(size === "tile" ? /^image\/webp$/ : /^image\/(?:jpeg|png|webp)$/).test(type)) return json({ error: "photo_unavailable" }, { status: 502, cors });
   const bytes = await r.arrayBuffer();
-  const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), b => b.toString(16).padStart(2, "0")).join("");
-  if (bytes.byteLength > 8 * 1024 * 1024 || digest !== hash) return json({ error: "photo_integrity" }, { status: 502, cors });
+  if (size === "tile") {
+    const b = new Uint8Array(bytes);
+    const webp = b.length > 12 && String.fromCharCode(...b.slice(0, 4)) === "RIFF" && String.fromCharCode(...b.slice(8, 12)) === "WEBP";
+    if (bytes.byteLength > 512 * 1024 || !webp) return json({ error: "photo_integrity" }, { status: 502, cors });
+  } else {
+    const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), b => b.toString(16).padStart(2, "0")).join("");
+    if (bytes.byteLength > 8 * 1024 * 1024 || digest !== hash) return json({ error: "photo_integrity" }, { status: 502, cors });
+  }
   const headers = new Headers(cors);
   headers.set("Content-Type", type);
-  headers.set("Cache-Control", "public, max-age=60");
+  // A day at the edge: the bytes never change (content addressed), the listing check above can.
+  headers.set("Cache-Control", "public, max-age=86400");
   headers.set("X-Content-Type-Options", "nosniff");
   return new Response(bytes, { headers });
 }
@@ -220,7 +236,7 @@ export default {
       if (url.pathname === "/health") {
         response = json({ ok: true }, { cors, cacheTtl: 0 });
       } else if (url.pathname.startsWith("/photos/")) {
-        response = await sharedImage(env, url.pathname.slice(8), cors, db(env));
+        response = await sharedImage(env, url.pathname.slice(8), cors, db(env), undefined, url.searchParams.get("size") === "tile" ? "tile" : "full");
       } else if (url.pathname === "/products") {
         const data = await listProducts(env, url);
         response = json({ products: data, count: data.length }, { cors, cacheTtl: ttl });

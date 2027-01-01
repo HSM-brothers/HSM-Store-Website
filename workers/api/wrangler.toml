@@ -11,7 +11,8 @@ CACHE_TTL_SECONDS = "60"
 # Secrets (set via: wrangler secret put <NAME>)
 # - TURSO_URL
 # - TURSO_AUTH_TOKEN
-# - R2_PUBLIC_BASE
+# - R2_PUBLIC_BASE (legacy store 1 products/ photos only; unset once store-images is retired)
+# Var CATALOG_API_URL: the store-data origin (photos come from its public route, no key needed).
 
 [[services]]
 binding = "CATALOG"
